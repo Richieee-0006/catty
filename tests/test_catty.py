@@ -252,3 +252,70 @@ def test_spot_submit_exec_uses_env_vars() -> None:
     assert cat_doc["submit"]["exec"] == 'catty spot-launch -- "$SPOT_VALUE_APP"'
     assert cats_doc["submit"]["exec"] == 'catty spot-open -- "$SPOT_VALUE_CATEGORY"'
     assert grouped_doc["submit"]["exec"] == 'catty spot-launch -- "$SPOT_VALUE_APP"'
+
+
+def test_spot_native_menu_and_pages_v011(tmp_path: Path) -> None:
+    import tomllib
+
+    apps_dir = tmp_path / "apps"
+    apps_dir.mkdir()
+    e1 = _make_entry(apps_dir, "alpha.desktop", "Alpha", exec_cmd="alpha %F", comment="First app")
+    e1.comment = "First\napp"
+    e2 = _make_entry(apps_dir, "beta.desktop", "Beta", exec_cmd="beta", comment="Second app")
+
+    frecency = tmp_path / "frecency.json"
+    frecency.write_text(json.dumps({"beta": {"count": 4, "last": 1700000000}}), encoding="utf-8")
+
+    out_dir = tmp_path / "spot_catty"
+    (tmp_path / "spot.css").write_text(".spot-window {}\n", encoding="utf-8")
+    backend = SpotBackend(output_dir=out_dir, frecency_path=frecency)
+    assert backend.generate(
+        {"alpha.desktop": "Utility", "beta.desktop": "Utility"},
+        {"alpha.desktop": e1, "beta.desktop": e2},
+        restart=False,
+    )
+
+    menu_doc = tomllib.loads((out_dir / "menu.toml").read_text(encoding="utf-8"))
+    pages_doc = tomllib.loads((out_dir / "pages.toml").read_text(encoding="utf-8"))
+
+    assert menu_doc["include"] == ["pages.toml"]
+    assert menu_doc["menu"]["start"] == "categories"
+    assert menu_doc["style"] == "../spot.css"
+
+    root_entries = pages_doc["page"]["categories"]["entry"]
+    assert len(root_entries) == 1
+    assert root_entries[0]["page"] == "cat_utility"
+    assert "Utility  (2)" in root_entries[0]["label"]
+
+    util_entries = pages_doc["page"]["cat_utility"]["entry"]
+    assert [e["label"] for e in util_entries] == ["Beta", "Alpha"]
+    assert util_entries[0]["exec"] == "catty spot-launch -- beta"
+    assert util_entries[1]["keywords"] == "First app alpha"
+
+    # Empty categories still produce a valid non-empty menu page
+    empty_pages = tomllib.loads(backend._build_menu_pages_toml([], {}))
+    assert len(empty_pages["page"]["categories"]["entry"]) == 1
+
+
+def test_spot_launch_selection_wraps_uwsm(tmp_path: Path) -> None:
+    out_dir = tmp_path / "spot_catty"
+    out_dir.mkdir()
+    backend = SpotBackend(output_dir=out_dir)
+    backend.index_path.write_text(
+        json.dumps({"appsByKey": {"btop": {"id": "btop", "exec": "btop", "terminal": True}}}),
+        encoding="utf-8",
+    )
+
+    spawned: list[list[str]] = []
+
+    def fake_popen(argv, **_kwargs):
+        spawned.append(argv)
+
+    with (
+        patch.object(backend, "_uwsm_active", return_value=True),
+        patch("shutil.which", side_effect=lambda name: f"/usr/bin/{name}" if name == "gtk-launch" else None),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        assert backend.launch_selection("btop") == 0
+
+    assert spawned == [["uwsm-app", "--", "gtk-launch", "btop"]]
